@@ -113,12 +113,13 @@ class EUtilsClient:
 
     # -- 公開API ------------------------------------------------------------
     def esearch(self, term, reldate=None, datetype="edat", mindate=None, maxdate=None,
-                limit=None, sort=None):
+                limit=None, sort=None, use_post=False):
         """検索式にマッチするPMIDを返す。
 
         reldate を渡すと「直近N日」、mindate/maxdate を渡すと期間指定になる。
         limit を渡すと上位 limit 件だけを返す(都度検索用)。省略時は全件。
         sort は "relevance"(関連度順)か "pub_date"(新しい順)。
+        use_post=True で検索式をPOSTで送る(PMIDを多数含む長い式のため)。
         """
         collected = []
         total = None
@@ -147,7 +148,7 @@ class EUtilsClient:
             if maxdate is not None:
                 params["maxdate"] = maxdate
 
-            raw = self._request("esearch.fcgi", params)
+            raw = self._request("esearch.fcgi", params, use_post=use_post)
             try:
                 payload = json.loads(raw)
                 result = payload["esearchresult"]
@@ -176,6 +177,21 @@ class EUtilsClient:
             collected = collected[:limit]
 
         return {"count": total, "pmids": collected, "query_translation": translation}
+
+    def filter_by_query(self, pmids, query, batch_size=200):
+        """pmids のうち、検索式 query にも一致するものだけを返す。
+
+        各トピックの文献がそのトピックの検索ブロックに本当に一致するかを
+        PubMed自身に判定させるために使う(推測で振り分けない)。
+        """
+        matched = set()
+        for index in range(0, len(pmids), batch_size):
+            batch = pmids[index:index + batch_size]
+            ids = " OR ".join(f"{pmid}[uid]" for pmid in batch)
+            result = self.esearch(f"({query}) AND ({ids})", datetype="edat",
+                                  limit=len(batch), use_post=True)
+            matched.update(result["pmids"])
+        return matched
 
     def efetch_xml(self, pmids):
         """PMIDのリストをefetchし、XML文字列のリスト(バッチごと)を返す。

@@ -128,4 +128,5 @@ cd ~/KOHEI-IIO && python3 -m arthroplasty_watch ask '"kinematic alignment"[tiab]
 ## 他のトピックとの境界
 
 - 人工肩関節 → `shoulder-arthroplasty-expert`
+- 膝OAへのPRP注射 → `prp-expert`
 - 人工関節感染 → 感染症の文献も併せて探す(`--topics knee infection`)

@@ -3,6 +3,7 @@
 import contextlib
 import io
 import json
+import re
 import tempfile
 import unittest
 import urllib.parse
@@ -244,40 +245,127 @@ class LibrarySearchTest(unittest.TestCase):
         self.assertEqual(archive_mod.year_key({"year": "記載なし"}), 0)
 
 
+class MembershipPubMed:
+    """トピック判定の問い合わせ ((core) AND (... [uid] OR ...)) に、PubMedと同じく
+    「指定PMIDのうちトピックに属するもの」だけを返す偽サーバ。efetch はフィクスチャ。"""
+
+    def __init__(self, members_by_core):
+        # {コアブロック文字列: 属するPMIDの集合}
+        self.members_by_core = members_by_core
+        self.requests = []
+
+    def __call__(self, request, timeout=None):
+        if request.data:
+            params = urllib.parse.parse_qs(request.data.decode("utf-8"))
+        else:
+            params = urllib.parse.parse_qs(urllib.parse.urlparse(request.full_url).query)
+        self.requests.append((request, params))
+        if "esearch" in request.full_url:
+            term = params["term"][0]
+            asked = re.findall(r"(\d+)\[uid\]", term)
+            members = set()
+            for core, pmids in self.members_by_core.items():
+                if core in term:
+                    members = pmids
+            ids = [pmid for pmid in asked if pmid in members]
+            return Resp(json.dumps(
+                {"esearchresult": {"count": str(len(ids)), "idlist": ids}}).encode())
+        return Resp(FIXTURE_XML.encode())
+
+
 class SearchAndReindexCommandTest(CliTestCase):
+    def setUp(self):
+        super().setUp()
+        self.knee_core = get_topic("knee").core
+        self.shoulder_core = get_topic("shoulder").core
+        # 40000001 は膝の文献、40000003 は肩の文献、40000002 はどちらにも属さない。
+        self.fake = MembershipPubMed({
+            self.knee_core: {"40000001"},
+            self.shoulder_core: {"40000003"},
+        })
+
+    def _seed_legacy_mixed_state(self):
+        """旧構成の移行と同じく、膝と肩に同じ取得済みPMIDが入っている状態。"""
+        for topic_id in ("knee", "shoulder"):
+            store = SeenStore(self.config.state_path(topic_id))
+            for pmid in ("40000001", "40000002", "40000003"):
+                store.mark_seen(pmid, "2026-07-25", {"A"})
+            store.save()
+
     def test_search_on_empty_library_explains_next_step(self):
         _, out, _ = self.run_cli(["search", "anything"])
         self.assertIn("reindex", out)
 
-    def test_reindex_fills_library_from_seen_pmids(self):
-        store = SeenStore(self.config.state_path("knee"))
-        for pmid in ("40000001", "40000002"):
-            store.mark_seen(pmid, "2026-07-25", {"A"})
-        store.save()
+    def test_reindex_adds_only_papers_that_pubmed_assigns_to_the_topic(self):
+        self._seed_legacy_mixed_state()
+        self.use_fake(self.fake)
+        self.run_cli(["reindex", "--topics", "knee", "shoulder"])
 
-        self.use_fake(FakePubMed([]))
-        self.run_cli(["reindex", "--topics", "knee"])
+        knee = archive_mod.library(self.config.state_dir, "knee")
+        shoulder = archive_mod.library(self.config.state_dir, "shoulder")
+        self.assertEqual(knee.existing_pmids(), {"40000001"})
+        self.assertEqual(shoulder.existing_pmids(), {"40000003"})
 
-        lib = archive_mod.library(self.config.state_dir, "knee")
-        self.assertEqual(lib.existing_pmids(), {"40000001", "40000002"})
-        record = next(r for r in lib.iter_records() if r["pmid"] == "40000001")
+        record = next(knee.iter_records())
         self.assertEqual(record["channels"], ["A"])  # 取得時のチャンネルを引き継ぐ
         self.assertIn("89.4 ± 6.2", record["abstract"])
 
-        # 2回目は追加分なし(冪等)
-        _, out, _ = self.run_cli(["reindex", "--topics", "knee"])
-        self.assertIn("未収録 0件", out)
+    def test_reindex_prunes_a_polluted_library_and_keeps_a_backup(self):
+        """前回の reindex で肩のライブラリに膝の文献が混ざった状態を修復する。"""
+        self._seed_legacy_mixed_state()
+        articles = {a.pmid: a for a in parse_efetch_xml(FIXTURE_XML)}
+        shoulder = archive_mod.library(self.config.state_dir, "shoulder")
+        shoulder.append(list(articles.values()), retrieved_on="2026-11-23")
+        self.assertEqual(shoulder.count(), 3)
 
-        _, out, _ = self.run_cli(["search", "cementless", "--topics", "knee"])
-        self.assertIn("PMID 40000001", out)
+        self.use_fake(self.fake)
+        _, out, _ = self.run_cli(["reindex", "--topics", "shoulder"])
+
+        self.assertEqual(shoulder.existing_pmids(), {"40000003"})
+        self.assertIn("トピック外の 2件をライブラリから除外", out)
+        backup = shoulder.path.with_name(shoulder.path.name + ".bak")
+        self.assertEqual(archive_mod.CaseArchive(backup).count(), 3)
+
+    def test_reindex_is_idempotent(self):
+        self._seed_legacy_mixed_state()
+        self.use_fake(self.fake)
+        self.run_cli(["reindex", "--topics", "knee"])
+        _, out, _ = self.run_cli(["reindex", "--topics", "knee"])
+        self.assertNotIn("を追加", out)
+        self.assertNotIn("除外 (", out)
+        self.assertEqual(
+            archive_mod.library(self.config.state_dir, "knee").existing_pmids(),
+            {"40000001"})
+
+    def test_membership_query_is_sent_by_post(self):
+        """PMIDを多数含む長い式になるためPOSTで送る。"""
+        self._seed_legacy_mixed_state()
+        self.use_fake(self.fake)
+        self.run_cli(["reindex", "--topics", "knee"])
+        esearches = [(r, prm) for r, prm in self.fake.requests if "esearch" in r.full_url]
+        self.assertTrue(esearches)
+        for request, params in esearches:
+            self.assertIsNotNone(request.data)
+            self.assertIn("[uid]", params["term"][0])
 
     def test_reindex_dry_run_writes_nothing(self):
-        store = SeenStore(self.config.state_path("knee"))
-        store.mark_seen("40000001", "2026-07-25", {"A"})
-        store.save()
-        self.use_fake(FakePubMed([]))
-        self.run_cli(["reindex", "--topics", "knee", "--dry-run"])
-        self.assertEqual(archive_mod.library(self.config.state_dir, "knee").count(), 0)
+        self._seed_legacy_mixed_state()
+        articles = {a.pmid: a for a in parse_efetch_xml(FIXTURE_XML)}
+        shoulder = archive_mod.library(self.config.state_dir, "shoulder")
+        shoulder.append(list(articles.values()), retrieved_on="2026-11-23")
+
+        self.use_fake(self.fake)
+        _, out, _ = self.run_cli(["reindex", "--topics", "shoulder", "--dry-run"])
+        self.assertIn("除外予定 2件", out)
+        self.assertEqual(shoulder.count(), 3)
+        self.assertFalse(shoulder.path.with_name(shoulder.path.name + ".bak").exists())
+
+    def test_search_after_reindex(self):
+        self._seed_legacy_mixed_state()
+        self.use_fake(self.fake)
+        self.run_cli(["reindex", "--topics", "knee"])
+        _, out, _ = self.run_cli(["search", "cementless", "--topics", "knee"])
+        self.assertIn("PMID 40000001", out)
 
 
 class WeeklyRunFillsLibraryTest(CliTestCase):

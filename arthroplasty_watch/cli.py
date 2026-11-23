@@ -587,10 +587,15 @@ def cmd_search(args, config):
 
 
 def cmd_reindex(args, config):
-    """取得済みPMIDのうちライブラリに無いものをPubMedから取得して補完する。
+    """文献ライブラリを、各トピックに本当に属する文献だけで構成し直す。
 
-    ライブラリ導入前に取得した文献(週次実行・遡り取得の過去分)を、
-    専門AIが検索できるようにするためのもの。記録はPubMedの内容そのもの。
+    1. 取得済みPMIDとライブラリ収録済みPMIDが、トピックの検証済み検索ブロックに
+       一致するかを PubMed 自身に判定させる(推測で振り分けない)
+    2. 一致しない文献はライブラリから除外する(元ファイルは .bak に退避)
+    3. 一致するのに未収録の文献を PubMed から取得して追加する
+
+    旧構成(膝と肩が同一トピック)の取得済みPMIDは膝・肩の両方に引き継がれており、
+    そのまま収録すると肩のライブラリに膝の文献が混ざる。これを防ぐための判定。
     """
     print("設定:")
     print(config.describe())
@@ -605,29 +610,51 @@ def cmd_reindex(args, config):
         store = SeenStore(config.state_path(topic.id)).load()
         lib = archive_mod.library(config.state_dir, topic.id)
         existing = lib.existing_pmids()
-        missing = [p for p in store.all_pmids() if p not in existing]
-        print(f"[{topic.label}] 取得済み {len(store)}件 / ライブラリ {len(existing)}件 "
-              f"/ 未収録 {len(missing)}件")
-        if args.dry_run or not missing:
+        seen = store.all_pmids()
+        candidates = list(dict.fromkeys(seen + sorted(existing)))
+        print(f"[{topic.label}] 取得済み {len(seen)}件 / ライブラリ {len(existing)}件")
+        if not candidates:
             continue
 
-        articles, failures = _fetch_articles(client, missing)
-        ok = []
-        for pmid in missing:
-            article = articles[pmid]
-            if article.fetch_failed:
-                continue
-            record = store.get(pmid) or {}
-            article.channels = list(record.get("channels", []))
-            ok.append(article)
-        added = lib.append(ok, retrieved_on=date_str)
-        print(f"    文献ライブラリ: {added}件を追加(累計 {lib.count()}件)")
-        for failure in failures:
-            print(f"    取得失敗 PMID {', '.join(failure['pmids'])}: {failure['reason']}",
-                  file=sys.stderr)
+        members = client.filter_by_query(candidates, topic.core)
+        outside_lib = existing - members
+        outside_seen = [p for p in seen if p not in members]
+        missing = [p for p in seen if p in members and p not in existing]
+        print(f"    PubMedで判定: このトピックに一致 {len(members)}件 / "
+              f"一致しない {len(set(candidates) - members)}件")
+        if outside_seen:
+            print(f"    取得済みのうち {len(outside_seen)}件はこのトピックの検索ブロックに"
+                  "一致しないため収録しない(旧構成からの引き継ぎ分など)")
+
+        if args.dry_run:
+            print(f"    [dry-run] ライブラリから除外予定 {len(outside_lib)}件 / "
+                  f"追加予定 {len(missing)}件")
+            continue
+
+        removed = lib.retain(existing & members)
+        if removed:
+            print(f"    トピック外の {removed}件をライブラリから除外 "
+                  f"(元ファイルは {lib.path.name}.bak に退避)")
+
+        if missing:
+            articles, failures = _fetch_articles(client, missing)
+            ok = []
+            for pmid in missing:
+                article = articles[pmid]
+                if article.fetch_failed:
+                    continue
+                record = store.get(pmid) or {}
+                article.channels = list(record.get("channels", []))
+                ok.append(article)
+            added = lib.append(ok, retrieved_on=date_str)
+            print(f"    未収録の {added}件を追加")
+            for failure in failures:
+                print(f"    取得失敗 PMID {', '.join(failure['pmids'])}: "
+                      f"{failure['reason']}", file=sys.stderr)
+        print(f"    文献ライブラリ: 累計 {lib.count()}件")
 
     if args.dry_run:
-        print("\n--dry-run のため、取得・書き込みは行いませんでした。")
+        print("\n--dry-run のため、ライブラリの書き換えは行いませんでした。")
     return 0
 
 
@@ -774,7 +801,7 @@ def build_parser():
     search_parser2.set_defaults(func=cmd_search)
 
     reindex_parser = subparsers.add_parser(
-        "reindex", help="取得済み文献をPubMedから再取得してライブラリに収録する")
+        "reindex", help="文献ライブラリを各トピックに属する文献だけで構成し直す")
     reindex_parser.add_argument("--topics", nargs="+", choices=sorted(TOPICS),
                                 help="対象トピック(既定: 全部)")
     reindex_parser.add_argument("--dry-run", action="store_true", help="件数だけ確認する")

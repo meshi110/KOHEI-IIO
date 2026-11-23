@@ -139,5 +139,6 @@ cd ~/KOHEI-IIO && python3 -m arthroplasty_watch ask '"scapular notching"[tiab] A
 ## 他のトピックとの境界
 
 - 人工膝関節 → `knee-arthroplasty-expert`
-- 腱板修復術(人工関節を使わない治療) → 腱板の文献も併せて探す(`--topics shoulder cuff`)
+- 腱板修復術(人工関節を使わない治療) → `rotator-cuff-expert`
+  (修復不能な広範囲断裂でリバース型と比べる場合は `--topics shoulder cuff` で両方を探す)
 - 人工関節感染 → 感染症の文献も併せて探す(`--topics shoulder infection`)

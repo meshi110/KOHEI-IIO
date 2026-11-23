@@ -341,7 +341,7 @@ python3 -m arthroplasty_watch backfill --from 2020/01/01 --to 2026/07/25 --high-
 
 ---
 
-## 専門AI(人工膝関節・人工肩関節)
+## 専門AI(人工膝関節・人工肩関節・腱板・PRP)
 
 質問のたびにPubMedをその場で検索し、**抄録に書かれた内容だけをPMID付きで答える**相談相手。
 記憶から論文や数値を書かないこと、毎回ライブ検索することを絶対ルールにしている。
@@ -350,6 +350,8 @@ python3 -m arthroplasty_watch backfill --from 2020/01/01 --to 2026/07/25 --high-
 |---|---|
 | 人工膝関節(TKA・UKA・PFA・再置換) | `knee-arthroplasty-expert` |
 | 人工肩関節(リバース型・解剖学的TSA・再置換) | `shoulder-arthroplasty-expert` |
+| 腱板断裂・腱板修復術 | `rotator-cuff-expert` |
+| 運動器のPRP治療 | `prp-expert` |
 
 定義は `.claude/skills/<スキル名>/SKILL.md`。
 
@@ -372,13 +374,19 @@ python3 -m arthroplasty_watch search '"scapular notching"' --topics shoulder --f
 - `ask` : その場でPubMedを検索し、抄録を原文のまま返す。週次の取得状態には影響しない。
   PubMedが実際に実行した式(自動変換後)も表示する。`--save` でvaultの `<トピック>/質問/` に保存。
 - `search` : 週次取得・遡り取得で貯めた文献ライブラリを検索する(ネットに出ない)。
-- `reindex` : ライブラリ導入前に取得済みの文献を、PubMedから取り直してライブラリに収録する。
-  **導入後に1回実行する。**
+- `reindex` : ライブラリを、各トピックに本当に属する文献だけで構成し直す。
+  取得済みの文献がトピックの検索ブロックに一致するかをPubMed自身に判定させ、
+  一致しないものはライブラリから除外(元ファイルは `.bak` に退避)、未収録のものは追加する。
+  旧構成(膝と肩が同一トピック)からの引き継ぎで膝・肩のライブラリが混ざるのを防ぐ。
+  **導入後と、この修正を取り込んだ後に1回実行する。**
 
 ```bash
 python3 -m arthroplasty_watch reindex --dry-run
 python3 -m arthroplasty_watch reindex
 ```
+
+各専門AIには、PubMed実機の検証で使えないと分かった略語を記載している
+(`RSA` 85%・`RCR` 75%・`PRP` 55% が無関係、`SCR` `ACP` も大半が無関係)。
 
 複数語の概念は `"..."[tiab]` で囲むこと。囲まないとPubMedの自動変換で無関係な語に広がる
 (検証: `kinematic alignment` 55件のうち約4割が自動変換による無関係な一致だった)。

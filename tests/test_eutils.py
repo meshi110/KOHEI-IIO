@@ -165,5 +165,20 @@ class EUtilsClientTest(unittest.TestCase):
         self.assertIsNotNone(opener.requests[0].data)
 
 
+
+class FilterByQueryTest(unittest.TestCase):
+    def test_batches_and_combines_results(self):
+        pages = [esearch_payload(2, ["1", "3"]), esearch_payload(1, ["250"])]
+        opener = RecordingOpener(pages)
+        client = EUtilsClient(tool="t", email="e@example.com", opener=opener,
+                              sleep=lambda s: None, rate_per_second=1000)
+        pmids = [str(i) for i in range(1, 301)]
+        matched = client.filter_by_query(pmids, "(core)")
+        self.assertEqual(matched, {"1", "3", "250"})
+        self.assertEqual(len(opener.requests), 2)  # 200件ずつ
+        term = parse_query(opener.requests[0])["term"][0]
+        self.assertTrue(term.startswith("((core)) AND (1[uid] OR 2[uid]"))
+        self.assertIsNotNone(opener.requests[0].data)  # POST
+
 if __name__ == "__main__":
     unittest.main()

@@ -13,6 +13,7 @@ vault側のMarkdownはObsidianで、こちらはCLIで検索できる。
 """
 
 import json
+import os
 import re
 import shlex
 from pathlib import Path
@@ -120,6 +121,27 @@ class CaseArchive:
 
     def count(self):
         return sum(1 for _ in self.iter_records())
+
+    def retain(self, keep_pmids):
+        """keep_pmids に含まれる記録だけを残す。元のファイルは .bak に退避する。
+
+        削除した件数を返す。書き換えは一時ファイル経由で原子的に行う。
+        """
+        if not self.path.exists():
+            return 0
+        records = list(self.iter_records())
+        kept = [r for r in records if r.get("pmid") in keep_pmids]
+        removed = len(records) - len(kept)
+        if removed == 0:
+            return 0
+        backup = self.path.with_name(self.path.name + ".bak")
+        backup.write_bytes(self.path.read_bytes())
+        tmp = self.path.with_name(self.path.name + ".tmp")
+        with tmp.open("w", encoding="utf-8") as handle:
+            for record in kept:
+                handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+        os.replace(tmp, self.path)
+        return removed
 
 
 def all_archives(state_dir):
