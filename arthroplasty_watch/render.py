@@ -30,7 +30,11 @@ def _format_doi(article):
     return f"[{article.doi}]({article.doi_url})"
 
 
-def render_article(article, index=None, channel_labels=None):
+RETRY_NOTE = "取得済みとして記録していないため、次回実行時に再取得を試みます。"
+
+
+def render_article(article, index=None, channel_labels=None, show_channels=True,
+                   failed_note=RETRY_NOTE):
     channel_labels = channel_labels or {}
     heading_number = f"{index}. " if index is not None else ""
     lines = [f"### {heading_number}{article.title}", ""]
@@ -38,7 +42,7 @@ def render_article(article, index=None, channel_labels=None):
     if article.fetch_failed:
         lines.append(
             f"> **{FETCH_FAILED}**: このPMIDのメタデータを取得できませんでした。"
-            "取得済みとして記録していないため、次回実行時に再取得を試みます。"
+            f"{failed_note}"
         )
         if article.fetch_error:
             lines.append(f"> 理由: {article.fetch_error}")
@@ -59,14 +63,11 @@ def render_article(article, index=None, channel_labels=None):
             f"- **著者**: {_format_authors(article.authors)}",
             f"- **言語**: {_format_list(article.languages)}",
             f"- **Publication type**: {_format_list(article.publication_types)}",
-            f"- **チャンネル**: {channels}",
-            "",
-            ABSTRACT_HEADING,
-            "",
-            article.abstract,
-            "",
         ]
     )
+    if show_channels:
+        lines.append(f"- **チャンネル**: {channels}")
+    lines.extend(["", ABSTRACT_HEADING, "", article.abstract, ""])
 
     if article.copyright:
         lines.extend([f"*{article.copyright}*", ""])
@@ -186,3 +187,93 @@ def write_note(path, content):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
     return path
+
+
+# --- 都度検索(ask)・ライブラリ検索の出力 -------------------------------------
+
+ASK_FAILED_NOTE = "再検索するか、PMIDでPubMedを直接確認してください。"
+
+
+def _brief_line(index, article):
+    types = ", ".join(
+        t for t in article.publication_types if t != "Journal Article"
+    ) or "Journal Article"
+    return (f"{index}. PMID {article.pmid} | {article.year} | {article.journal} | "
+            f"{types}\n   {article.title}")
+
+
+def render_ask_results(*, searched_on, query, term, total, articles, sort_label,
+                       evidence_label, topic_label=None, date_range=None,
+                       brief=False, query_translation=""):
+    """都度検索の結果。件数・検索式はすべて実測値を書く。"""
+    lines = [
+        f"# PubMed検索結果: {query}",
+        "",
+        f"- 実施日: {searched_on}",
+        f"- 対象トピック: {topic_label or '指定なし'}",
+        f"- エビデンス水準: {evidence_label}",
+        f"- 出版年の範囲: {date_range or '指定なし'}",
+        f"- 並び順: {sort_label}",
+        f"- PubMed該当総数: {total}件 / 表示: {len(articles)}件",
+        "- 出典: PubMed (NCBI E-utilities)。抄録は原文ママ(未要約・未翻訳)",
+        "",
+        "検索式:",
+        "",
+        "```",
+        term,
+        "```",
+        "",
+    ]
+    if query_translation:
+        lines.extend([
+            "PubMedが実際に実行した式(自動変換後。意図しない展開がないか確認する):",
+            "",
+            "```",
+            query_translation,
+            "```",
+            "",
+        ])
+    if not articles:
+        lines.extend(["(該当なし)", ""])
+        return "\n".join(lines)
+
+    if brief:
+        for index, article in enumerate(articles, start=1):
+            lines.append(_brief_line(index, article))
+        lines.append("")
+        return "\n".join(lines)
+
+    for index, article in enumerate(articles, start=1):
+        lines.append(render_article(article, index=index, show_channels=False,
+                                    failed_note=ASK_FAILED_NOTE))
+        lines.extend(["---", ""])
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def render_library_hits(*, query, hits, total_records, topic_labels, full=False):
+    """ローカル文献ライブラリの検索結果。"""
+    lines = [
+        f"# ローカル文献ライブラリ検索: {query}",
+        "",
+        f"- 検索対象: {', '.join(topic_labels) if topic_labels else '(ライブラリなし)'}",
+        f"- 蓄積件数: {total_records}件 / 該当: {len(hits)}件(新しい順)",
+        "- 出典: 週次取得・遡り取得でPubMedから取得した記録。抄録は原文ママ",
+        "",
+    ]
+    if not hits:
+        lines.extend(["(該当なし)", ""])
+        return "\n".join(lines)
+    for index, record in enumerate(hits, start=1):
+        types = ", ".join(t for t in (record.get("publication_types") or [])
+                          if t != "Journal Article") or "Journal Article"
+        lines.append(f"{index}. PMID {record.get('pmid')} | {record.get('year')} | "
+                     f"{record.get('journal')} | {types} | "
+                     f"トピック: {', '.join(record.get('_topics', []))}")
+        lines.append(f"   {record.get('title')}")
+        doi = record.get("doi", "")
+        if doi and not doi.startswith("記載なし") and doi != FETCH_FAILED:
+            lines.append(f"   DOI: https://doi.org/{doi}")
+        if full:
+            lines.extend(["", record.get("abstract", NOT_IN_RECORD), ""])
+    lines.append("")
+    return "\n".join(lines)

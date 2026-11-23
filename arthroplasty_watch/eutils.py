@@ -112,14 +112,20 @@ class EUtilsClient:
         raise EUtilsError(f"{endpoint} が失敗しました: {last_error}")
 
     # -- 公開API ------------------------------------------------------------
-    def esearch(self, term, reldate=None, datetype="edat", mindate=None, maxdate=None):
-        """検索式にマッチするPMIDを全件返す。
+    def esearch(self, term, reldate=None, datetype="edat", mindate=None, maxdate=None,
+                limit=None, sort=None):
+        """検索式にマッチするPMIDを返す。
 
         reldate を渡すと「直近N日」、mindate/maxdate を渡すと期間指定になる。
+        limit を渡すと上位 limit 件だけを返す(都度検索用)。省略時は全件。
+        sort は "relevance"(関連度順)か "pub_date"(新しい順)。
         """
         collected = []
         total = None
+        translation = ""
         retstart = 0
+        page_size = min(limit, ESEARCH_PAGE_SIZE) if limit else ESEARCH_PAGE_SIZE
+        cap = min(limit, MAX_TOTAL_RESULTS) if limit else MAX_TOTAL_RESULTS
 
         while True:
             params = self._base_params()
@@ -127,11 +133,13 @@ class EUtilsClient:
                 {
                     "term": term,
                     "retmode": "json",
-                    "retmax": ESEARCH_PAGE_SIZE,
+                    "retmax": page_size,
                     "retstart": retstart,
                     "datetype": datetype,
                 }
             )
+            if sort:
+                params["sort"] = sort
             if reldate is not None:
                 params["reldate"] = reldate
             if mindate is not None:
@@ -151,14 +159,23 @@ class EUtilsClient:
 
             if total is None:
                 total = int(result.get("count", 0))
+                # PubMedが自動変換後に実際に実行した式。意図しない展開の確認に使う。
+                translation = result.get("querytranslation", "")
             page = result.get("idlist", [])
-            collected.extend(page)
+            seen = set(collected)
+            new_ids = [pmid for pmid in page if pmid not in seen]
+            collected.extend(new_ids)
 
-            if not page or len(collected) >= min(total, MAX_TOTAL_RESULTS):
+            # 短いページ = 結果の終端。新規が無いページも打ち切る(重複・無限ループ防止)。
+            if (not new_ids or len(page) < page_size
+                    or len(collected) >= min(total, cap)):
                 break
-            retstart += ESEARCH_PAGE_SIZE
+            retstart += page_size
 
-        return {"count": total, "pmids": collected}
+        if limit:
+            collected = collected[:limit]
+
+        return {"count": total, "pmids": collected, "query_translation": translation}
 
     def efetch_xml(self, pmids):
         """PMIDのリストをefetchし、XML文字列のリスト(バッチごと)を返す。

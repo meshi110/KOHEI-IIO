@@ -258,6 +258,43 @@ HIGH_EVIDENCE_TERMS = [
 ]
 
 
+# 都度検索(ask)のエビデンス水準。
+ASK_EVIDENCE_LEVELS = {
+    # SR・メタ解析・ガイドラインのみ
+    "high": HIGH_EVIDENCE_TERMS,
+    # 上記 + RCT
+    "rct": HIGH_EVIDENCE_TERMS + ["randomized controlled trial[pt]"],
+    # 絞り込みなし
+    "any": None,
+}
+
+
+def build_ask_term(query, topic=None, evidence="any", include_case_reports=False):
+    """都度検索の検索式を組み立てる。
+
+    利用者の検索語 AND (トピックのコアブロック) AND (エビデンスフィルタ)。
+    トピックを指定すると、検証済みのコアブロックで対象を絞れる
+    (例: 膝トピック + "kinematic alignment")。
+    """
+    query = (query or "").strip()
+    if not query:
+        raise ValueError("検索語が空です")
+    if evidence not in ASK_EVIDENCE_LEVELS:
+        raise ValueError(
+            f"未知のエビデンス水準: {evidence} (利用可能: {', '.join(ASK_EVIDENCE_LEVELS)})"
+        )
+    parts = [f"({query})"]
+    if topic is not None:
+        parts.append(topic.core)
+    terms = ASK_EVIDENCE_LEVELS[evidence]
+    if terms:
+        parts.append(_or_block(terms))
+    term = " AND ".join(parts)
+    if not include_case_reports:
+        term = f"{term} NOT {CASE_REPORT_PT}"
+    return term
+
+
 def high_evidence_channel(topic):
     """トピックのコアブロックに高エビデンスフィルタをかけたチャンネル。"""
     return Channel(

@@ -341,6 +341,52 @@ python3 -m arthroplasty_watch backfill --from 2020/01/01 --to 2026/07/25 --high-
 
 ---
 
+## 専門AI(人工膝関節・人工肩関節)
+
+質問のたびにPubMedをその場で検索し、**抄録に書かれた内容だけをPMID付きで答える**相談相手。
+記憶から論文や数値を書かないこと、毎回ライブ検索することを絶対ルールにしている。
+
+| 専門AI | スキル名 |
+|---|---|
+| 人工膝関節(TKA・UKA・PFA・再置換) | `knee-arthroplasty-expert` |
+| 人工肩関節(リバース型・解剖学的TSA・再置換) | `shoulder-arthroplasty-expert` |
+
+定義は `.claude/skills/<スキル名>/SKILL.md`。
+
+### 使い方
+
+- **Claude Code**(このリポジトリを開いたセッション): そのまま膝・肩の質問をすれば自動で使われる。
+  明示するなら `/knee-arthroplasty-expert 質問` のように呼ぶ。
+- **Claudeアプリ(スマホ・PC)**: スキルのzipを設定のSkillsからアップロードする。
+  PubMedコネクタが有効であれば、アプリでも同じルールで答える。
+
+### 裏で使う道具
+
+Mac上では、ローカルの蓄積と制限の無いライブ検索を使う:
+
+```bash
+python3 -m arthroplasty_watch ask '"kinematic alignment"[tiab]' --topic knee --evidence high --years 5
+python3 -m arthroplasty_watch search '"scapular notching"' --topics shoulder --full
+```
+
+- `ask` : その場でPubMedを検索し、抄録を原文のまま返す。週次の取得状態には影響しない。
+  PubMedが実際に実行した式(自動変換後)も表示する。`--save` でvaultの `<トピック>/質問/` に保存。
+- `search` : 週次取得・遡り取得で貯めた文献ライブラリを検索する(ネットに出ない)。
+- `reindex` : ライブラリ導入前に取得済みの文献を、PubMedから取り直してライブラリに収録する。
+  **導入後に1回実行する。**
+
+```bash
+python3 -m arthroplasty_watch reindex --dry-run
+python3 -m arthroplasty_watch reindex
+```
+
+複数語の概念は `"..."[tiab]` で囲むこと。囲まないとPubMedの自動変換で無関係な語に広がる
+(検証: `kinematic alignment` 55件のうち約4割が自動変換による無関係な一致だった)。
+
+ライブラリは `state/library_<トピック>.jsonl`(`.gitignore` 済み、iCloud外)。
+
+---
+
 ## 7. 厳守事項と、その実装
 
 | 方針 | 実装 |
@@ -370,6 +416,9 @@ python3 -m arthroplasty_watch backfill --from 2020/01/01 --to 2026/07/25 --high-
 | `python3 -m arthroplasty_watch run --reldate 30` | 直近30日で取得 |
 | `python3 -m arthroplasty_watch topics` | トピック一覧と出力先 |
 | `python3 -m arthroplasty_watch backfill --from 2021/01/01 --to 2026/07/25 --topics infection` | 遡り取得 |
+| `python3 -m arthroplasty_watch ask '"検索語"[tiab]' --topic knee` | その場でPubMed検索(都度検索) |
+| `python3 -m arthroplasty_watch search "検索語"` | 蓄積した文献ライブラリの検索 |
+| `python3 -m arthroplasty_watch reindex` | 取得済み文献をライブラリに収録 |
 | `python3 -m arthroplasty_watch search-cases "検索語"` | 症例報告の横断検索 |
 | `python3 -m arthroplasty_watch stats` | 現在の状態 |
 

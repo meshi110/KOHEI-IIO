@@ -75,6 +75,9 @@ class SeenStore:
             "channels": sorted(channels),
         }
 
+    def all_pmids(self):
+        return list(self._data["pmids"].keys())
+
     def get(self, pmid):
         return self._data["pmids"].get(pmid)
 

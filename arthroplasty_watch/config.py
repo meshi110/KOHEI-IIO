@@ -20,6 +20,7 @@ DEFAULT_VAULT_DIR = "~/Desktop/KOHEI-Vault"
 #   <vault>/文献監視/<トピックのフォルダ名>/YYYY-MM-DD.md
 DEFAULT_SUBDIR = "文献監視"
 CASE_REPORTS_FOLDER = "症例報告"
+ASK_FOLDER = "質問"
 
 # NCBI の規約レート。APIキーありで10req/秒、なしで3req/秒。
 # 「厳守」のため、上限そのものではなく少し下を実効レートとして使う。
@@ -92,6 +93,13 @@ class Config:
 
     def case_output_dir(self, topic):
         return self.vault_dir / self.subdir / topic.folder / CASE_REPORTS_FOLDER
+
+    def ask_output_dir(self, topic=None):
+        """都度検索(ask --save)の保存先。トピック未指定なら 文献監視/質問/。"""
+        base = self.vault_dir / self.subdir
+        if topic is None:
+            return base / ASK_FOLDER
+        return base / topic.folder / ASK_FOLDER
 
     # -- 移行前の旧パス(1トピック時代) --------------------------------------
     @property

@@ -10,8 +10,10 @@
 """
 
 import argparse
+import json
+import re
 import sys
-from datetime import datetime
+from datetime import date, datetime
 
 from . import archive as archive_mod
 from .archive import CaseArchive
@@ -19,9 +21,16 @@ from .config import ConfigError, load_config
 from .eutils import EUtilsClient, EUtilsError
 from .migrate import migrate_legacy_state
 from .parse import failed_article, parse_documents
-from .render import render_note, write_note
+from .render import render_ask_results, render_library_hits, render_note, write_note
 from .state import SeenStore
-from .topics import DEFAULT_TOPIC_IDS, TOPICS, get_topic, high_evidence_channel
+from .topics import (
+    ASK_EVIDENCE_LEVELS,
+    DEFAULT_TOPIC_IDS,
+    TOPICS,
+    build_ask_term,
+    get_topic,
+    high_evidence_channel,
+)
 
 
 def _build_client(config):
@@ -254,8 +263,22 @@ def _run_topic(client, config, topic, *, date_str, reldate, dry_run):
         if added:
             print(f"    症例報告保管庫: {added}件を追加(累計 {case_archive.count()}件)")
 
+    # 専門AIがローカルの蓄積から根拠を引けるよう、取得できた全文献を保存する。
+    _add_to_library(config, topic, main_articles + case_articles, date_str)
+
     store.save(last_run=datetime.now().isoformat(timespec="seconds"))
     return summary
+
+
+def _add_to_library(config, topic, articles, date_str):
+    ok = [a for a in articles if not a.fetch_failed]
+    if not ok:
+        return 0
+    lib = archive_mod.library(config.state_dir, topic.id)
+    added = lib.append(ok, retrieved_on=date_str)
+    if added:
+        print(f"    文献ライブラリ: {added}件を追加(累計 {lib.count()}件)")
+    return added
 
 
 def cmd_run(args, config):
@@ -379,6 +402,8 @@ def cmd_backfill(args, config):
             print(f"    症例報告保管庫: {added}件を追加"
                   f"(累計 {case_archive.count()}件)")
 
+        _add_to_library(config, topic, collected, date_str)
+
         chunk_size = max(1, args.chunk_size)
         chunks = _chunk_articles(collected, chunk_size)
         base = (f"backfill_{args.date_from.replace('/', '-')}_"
@@ -437,6 +462,172 @@ def cmd_backfill(args, config):
 
     if args.dry_run:
         print("\n--dry-run のため、取得・書き込み・状態更新は行いませんでした。")
+    return 0
+
+
+SORT_LABELS = {"relevance": "関連度順", "pub_date": "新しい順"}
+EVIDENCE_LABELS = {
+    "high": "SR/メタ解析/ガイドライン",
+    "rct": "SR/メタ解析/ガイドライン/RCT",
+    "any": "絞り込みなし",
+}
+ASK_MAX_LIMIT = 200
+
+
+def _ask_date_range(years, today=None):
+    """直近N年の出版日範囲。ahead-of-print(号の日付が未来)も含めるため上限は翌年末。"""
+    if not years:
+        return None, None
+    today = today or date.today()
+    try:
+        start = today.replace(year=today.year - years)
+    except ValueError:  # 2月29日
+        start = today.replace(year=today.year - years, day=28)
+    return start.strftime("%Y/%m/%d"), f"{today.year + 1}/12/31"
+
+
+def _slug(text, max_len=40):
+    slug = re.sub(r"[^\w]+", "-", text).strip("-")
+    return (slug[:max_len].strip("-")) or "query"
+
+
+def cmd_ask(args, config):
+    """都度検索: その場でPubMedを検索し、抄録付きで返す。
+
+    取得済みPMIDの状態は変更しない(週次の差分抽出に影響しない)。
+    """
+    client = _build_client(config)
+    topic = get_topic(args.topic) if args.topic else None
+    term = build_ask_term(args.query, topic=topic, evidence=args.evidence,
+                          include_case_reports=args.include_case_reports)
+    mindate, maxdate = _ask_date_range(args.years)
+    limit = max(1, min(args.max, ASK_MAX_LIMIT))
+
+    result = client.esearch(term, datetype="pdat", mindate=mindate, maxdate=maxdate,
+                            limit=limit, sort=args.sort)
+    pmids = result["pmids"]
+    by_pmid, _failures = _fetch_articles(client, pmids)
+    articles = [by_pmid[p] for p in pmids if p in by_pmid]
+
+    searched_on = datetime.now().strftime("%Y-%m-%d")
+    date_range = f"{mindate}〜(直近{args.years}年)" if mindate else None
+
+    if args.format == "json":
+        output = json.dumps(
+            {
+                "searched_on": searched_on,
+                "query": args.query,
+                "topic": topic.id if topic else None,
+                "evidence": args.evidence,
+                "date_range": date_range,
+                "sort": args.sort,
+                "term": term,
+                "query_translation": result.get("query_translation", ""),
+                "total": result["count"],
+                "articles": [a.to_dict() for a in articles],
+                "source": "PubMed (NCBI E-utilities)",
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    else:
+        output = render_ask_results(
+            searched_on=searched_on,
+            query=args.query,
+            term=term,
+            total=result["count"],
+            articles=articles,
+            sort_label=SORT_LABELS[args.sort],
+            evidence_label=EVIDENCE_LABELS[args.evidence],
+            topic_label=topic.label if topic else None,
+            date_range=date_range,
+            brief=args.brief,
+            query_translation=result.get("query_translation", ""),
+        )
+    print(output)
+
+    if args.save:
+        _check_vault(config, args.create_vault)
+        base = config.ask_output_dir(topic) / f"{searched_on}_{_slug(args.query)}.md"
+        path = _resolve_output_path(base, True)
+        markdown = output if args.format != "json" else render_ask_results(
+            searched_on=searched_on, query=args.query, term=term,
+            total=result["count"], articles=articles,
+            sort_label=SORT_LABELS[args.sort],
+            evidence_label=EVIDENCE_LABELS[args.evidence],
+            topic_label=topic.label if topic else None, date_range=date_range,
+            query_translation=result.get("query_translation", ""),
+        )
+        write_note(path, markdown)
+        print(f"保存: {path}", file=sys.stderr)
+    return 0
+
+
+def cmd_search(args, config):
+    """ローカル文献ライブラリの検索(ネットに出ない)。"""
+    migrate_legacy_state(config)
+    ids = args.topics or archive_mod.library_topic_ids(config.state_dir)
+    counts = archive_mod.count_library(config.state_dir)
+    total = sum(counts.get(t, 0) for t in ids)
+    labels = [TOPICS[t].label if t in TOPICS else t for t in ids if counts.get(t)]
+
+    if total == 0:
+        print(f"文献ライブラリは空です: {config.state_dir}")
+        print("`reindex` で取得済み文献を取り込むか、週次実行・遡り取得の蓄積を待ってください。")
+        return 0
+
+    hits = archive_mod.search_library(config.state_dir, args.query, ids, limit=args.limit)
+    if args.format == "json":
+        print(json.dumps({"query": args.query, "total_records": total, "hits": hits},
+                         ensure_ascii=False, indent=2))
+    else:
+        print(render_library_hits(query=args.query, hits=hits, total_records=total,
+                                  topic_labels=labels, full=args.full))
+    return 0
+
+
+def cmd_reindex(args, config):
+    """取得済みPMIDのうちライブラリに無いものをPubMedから取得して補完する。
+
+    ライブラリ導入前に取得した文献(週次実行・遡り取得の過去分)を、
+    専門AIが検索できるようにするためのもの。記録はPubMedの内容そのもの。
+    """
+    print("設定:")
+    print(config.describe())
+    for message in migrate_legacy_state(config):
+        print(f"  [移行] {message}")
+    print()
+
+    client = _build_client(config)
+    date_str = datetime.now().strftime("%Y-%m-%d")
+
+    for topic in _selected_topics(args):
+        store = SeenStore(config.state_path(topic.id)).load()
+        lib = archive_mod.library(config.state_dir, topic.id)
+        existing = lib.existing_pmids()
+        missing = [p for p in store.all_pmids() if p not in existing]
+        print(f"[{topic.label}] 取得済み {len(store)}件 / ライブラリ {len(existing)}件 "
+              f"/ 未収録 {len(missing)}件")
+        if args.dry_run or not missing:
+            continue
+
+        articles, failures = _fetch_articles(client, missing)
+        ok = []
+        for pmid in missing:
+            article = articles[pmid]
+            if article.fetch_failed:
+                continue
+            record = store.get(pmid) or {}
+            article.channels = list(record.get("channels", []))
+            ok.append(article)
+        added = lib.append(ok, retrieved_on=date_str)
+        print(f"    文献ライブラリ: {added}件を追加(累計 {lib.count()}件)")
+        for failure in failures:
+            print(f"    取得失敗 PMID {', '.join(failure['pmids'])}: {failure['reason']}",
+                  file=sys.stderr)
+
+    if args.dry_run:
+        print("\n--dry-run のため、取得・書き込みは行いませんでした。")
     return 0
 
 
@@ -548,6 +739,47 @@ def build_parser():
     stats_parser = subparsers.add_parser("stats", help="現在の状態を表示する")
     stats_parser.set_defaults(func=cmd_stats)
 
+    ask_parser = subparsers.add_parser(
+        "ask", help="その場でPubMedを検索し抄録付きで表示する(都度検索)")
+    ask_parser.add_argument("query", help='検索語(英語推奨)。例: "kinematic alignment"')
+    ask_parser.add_argument("--topic", choices=sorted(TOPICS),
+                            help="トピックのコアブロックで対象を絞る(例: knee)")
+    ask_parser.add_argument("--evidence", choices=sorted(ASK_EVIDENCE_LEVELS),
+                            default="any",
+                            help="high=SR/メタ/ガイドライン, rct=それ+RCT, any=絞らない")
+    ask_parser.add_argument("--years", type=int, help="直近N年に出版されたものに限る")
+    ask_parser.add_argument("--max", type=int, default=20,
+                            help=f"表示件数(既定20、最大{ASK_MAX_LIMIT})")
+    ask_parser.add_argument("--sort", choices=sorted(SORT_LABELS), default="relevance",
+                            help="relevance=関連度順(既定), pub_date=新しい順")
+    ask_parser.add_argument("--brief", action="store_true",
+                            help="抄録を省き1件1行で表示する")
+    ask_parser.add_argument("--format", choices=["md", "json"], default="md")
+    ask_parser.add_argument("--include-case-reports", action="store_true",
+                            help="症例報告も含める(既定は除外)")
+    ask_parser.add_argument("--save", action="store_true",
+                            help="結果をvaultの <トピック>/質問/ に保存する")
+    ask_parser.add_argument("--create-vault", action="store_true",
+                            help="vaultフォルダが無ければ作成する")
+    ask_parser.set_defaults(func=cmd_ask)
+
+    search_parser2 = subparsers.add_parser(
+        "search", help="ローカル文献ライブラリを検索する(ネットに出ない)")
+    search_parser2.add_argument("query", help='検索語。"..." で語句検索、空白区切りはAND')
+    search_parser2.add_argument("--topics", nargs="+", choices=sorted(TOPICS),
+                                help="対象トピック(既定: 全部)")
+    search_parser2.add_argument("--limit", type=int, default=20, help="最大表示件数")
+    search_parser2.add_argument("--full", action="store_true", help="抄録も表示する")
+    search_parser2.add_argument("--format", choices=["md", "json"], default="md")
+    search_parser2.set_defaults(func=cmd_search)
+
+    reindex_parser = subparsers.add_parser(
+        "reindex", help="取得済み文献をPubMedから再取得してライブラリに収録する")
+    reindex_parser.add_argument("--topics", nargs="+", choices=sorted(TOPICS),
+                                help="対象トピック(既定: 全部)")
+    reindex_parser.add_argument("--dry-run", action="store_true", help="件数だけ確認する")
+    reindex_parser.set_defaults(func=cmd_reindex)
+
     return parser
 
 
@@ -560,7 +792,7 @@ def main(argv=None):
     try:
         config = load_config(args.env)
         return args.func(args, config)
-    except (ConfigError, EUtilsError, RuntimeError, KeyError) as exc:
+    except (ConfigError, EUtilsError, RuntimeError, KeyError, ValueError) as exc:
         print(f"エラー: {exc}", file=sys.stderr)
         return 1
 
